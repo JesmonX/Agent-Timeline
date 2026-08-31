@@ -1,0 +1,21 @@
+{
+  "name": "@agent-replay/cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "agr": "./dist/bin.js"
+  },
+  "dependencies": {
+    "@agent-replay/adapters": "workspace:*",
+    "@agent-replay/core": "workspace:*",
+    "@agent-replay/runtime": "workspace:*",
+    "@agent-replay/storage": "workspace:*",
+    "ink": "^7.1.1",
+    "react": "^19.2.8",
+    "smol-toml": "^1.8.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19.2.18"
+  }
+}

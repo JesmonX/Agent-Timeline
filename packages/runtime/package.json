@@ -1,0 +1,14 @@
+{
+  "name": "@agent-replay/runtime",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": { ".": "./dist/index.js" },
+  "dependencies": {
+    "@agent-replay/adapters": "workspace:*",
+    "@agent-replay/core": "workspace:*",
+    "@agent-replay/storage": "workspace:*"
+  }
+}

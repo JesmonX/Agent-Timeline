@@ -1,0 +1,34 @@
+{
+  "name": "agent-replay-workspace",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "agr": "./agr.mjs"
+  },
+  "files": [
+    "dist",
+    "agr.mjs"
+  ],
+  "packageManager": "pnpm@11.21.0",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "build": "tsc -b && esbuild packages/cli/src/bin.ts --bundle --platform=node --format=esm --target=node22 --external:ink --external:react --external:'react/*' --outfile=dist/agr.js",
+    "clean": "tsc -b --clean",
+    "typecheck": "tsc -b --pretty false",
+    "test": "pnpm build && node --test tests/*.test.mjs",
+    "agr": "node --no-warnings=ExperimentalWarning --import tsx packages/cli/src/bin.ts"
+  },
+  "dependencies": {
+    "ink": "^7.1.1",
+    "react": "^19.2.8"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "esbuild": "^0.28.2",
+    "tsx": "^4.20.0",
+    "typescript": "^5.9.0"
+  }
+}
