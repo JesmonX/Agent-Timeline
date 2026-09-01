@@ -15,7 +15,7 @@ export async function createServices() {
   await ensureStateLayout(layout);
   const config = await loadConfig(layout.config);
   const repository = new SqliteStateRepository(layout.database);
-  repository.initialize();
+  await repository.initialize();
   const objects = new ObjectStore(layout.objects);
   const conversations = new ConversationStore(objects);
   const snapshots = new SnapshotEngine(objects);
@@ -34,3 +34,14 @@ export async function createServices() {
 }
 
 export type Services = Awaited<ReturnType<typeof createServices>>;
+
+export async function withServicesLifetime<T>(
+  services: Services,
+  operation: (services: Services) => Promise<T>,
+): Promise<T> {
+  try {
+    return await operation(services);
+  } finally {
+    await services.repository.close();
+  }
+}

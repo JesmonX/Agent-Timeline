@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import React from "react";
 import { renderToString } from "ink";
-import { HomeView } from "../packages/cli/dist/tui/app.js";
+import { HomeView, parseAgentArgumentLine } from "../packages/cli/dist/tui/app.js";
 import { effectiveLanguage, translator } from "../packages/cli/dist/tui/i18n.js";
 import {
   filterConversations,
@@ -24,6 +24,7 @@ const model = {
       lastActivity: 120_000,
       momentCount: 7,
       running: false,
+      failedCaptureCount: 0,
     },
     {
       kind: "native",
@@ -45,6 +46,14 @@ test("TUI helpers filter conversations, localize, and keep the selection visible
   assert.equal(relativeTime(0, 3_600_000), "1h");
   assert.equal(effectiveLanguage("auto", { LANG: "zh_CN.UTF-8" }), "zh-CN");
   assert.equal(effectiveLanguage("auto", { LANG: "en_US.UTF-8" }), "en");
+});
+
+test("TUI parses passthrough arguments without invoking a shell", () => {
+  assert.deepEqual(
+    parseAgentArgumentLine('--model "large model" --flag C:\\work\\tree empty=""'),
+    ["--model", "large model", "--flag", "C:\\work\\tree", "empty="],
+  );
+  assert.throws(() => parseAgentArgumentLine('--model "unterminated'), /Unclosed quote/);
 });
 
 test("home screen renders managed and discoverable native conversations at wide and narrow widths", () => {

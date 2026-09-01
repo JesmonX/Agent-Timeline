@@ -9,17 +9,15 @@ export async function currentProject(services: Services, required: true): Promis
 export async function currentProject(services: Services, required: false): Promise<Project | null>;
 export async function currentProject(services: Services, required: boolean): Promise<Project | null> {
   const detected = await detectSource(process.cwd());
-  let project = services.repository.findProjectByRoot(detected.rootPath);
+  let project = await services.repository.findProjectByRoot(detected.rootPath);
   if (!project) {
     const cwd = resolve(process.cwd());
-    const workspace = services.repository
-      .listWorkspaces()
+    const workspace = (await services.repository.listWorkspaces())
       .filter((candidate) => within(cwd, candidate.path))
       .sort((left, right) => right.path.length - left.path.length)[0];
-    project = workspace ? services.repository.getProject(workspace.projectId) : null;
+    project = workspace ? await services.repository.getProject(workspace.projectId) : null;
     if (!project) {
-      project = services.repository
-        .listProjects()
+      project = (await services.repository.listProjects())
         .filter((candidate) => within(cwd, candidate.rootPath))
         .sort((left, right) => right.rootPath.length - left.rootPath.length)[0] ?? null;
     }
@@ -44,7 +42,7 @@ export async function resolveTimeline(
 ): Promise<{ project: Project; timeline: Timeline }> {
   const project = await currentProject(services, true);
   const timelinePrefix = optionString(parsed, "timeline");
-  const timelines = services.repository.listTimelines(project.id);
+  const timelines = await services.repository.listTimelines(project.id);
   const timeline = timelinePrefix
     ? uniquePrefix(timelines, timelinePrefix, (value) => value.id, "Timeline")
     : timelines[0];

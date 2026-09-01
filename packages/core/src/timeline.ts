@@ -10,25 +10,25 @@ export interface HistoryNode {
 export class TimelineService {
   constructor(private readonly repository: StateRepository) {}
 
-  switchActive(timelineId: TimelineId, momentId: MomentId): Timeline {
-    const running = this.repository.findRunningExecution(timelineId);
+  async switchActive(timelineId: TimelineId, momentId: MomentId): Promise<Timeline> {
+    const running = await this.repository.findRunningExecution(timelineId);
     invariant(
       running === null,
       "timeline_running",
       `Timeline ${timelineId} has a running execution; exit it before switching Moments.`,
     );
-    this.repository.setActiveMoment(timelineId, momentId);
-    const timeline = this.repository.getTimeline(timelineId);
+    await this.repository.setActiveMoment(timelineId, momentId);
+    const timeline = await this.repository.getTimeline(timelineId);
     invariant(timeline, "timeline_not_found", `Timeline ${timelineId} does not exist.`);
     return timeline;
   }
 
-  tree(timelineId: TimelineId): HistoryNode | null {
-    const timeline = this.repository.getTimeline(timelineId);
+  async tree(timelineId: TimelineId): Promise<HistoryNode | null> {
+    const timeline = await this.repository.getTimeline(timelineId);
     invariant(timeline, "timeline_not_found", `Timeline ${timelineId} does not exist.`);
     if (timeline.rootMomentId === null) return null;
 
-    const moments = this.repository.listMoments(timelineId);
+    const moments = await this.repository.listMoments(timelineId);
     const nodes = new Map<string, HistoryNode>();
     for (const moment of moments) nodes.set(moment.id, { moment, children: [] });
     for (const moment of moments) {

@@ -1,13 +1,13 @@
-import { readFile } from "node:fs/promises";
+import { stat } from "node:fs/promises";
 import type {
   AdapterCaptureResult,
   AgentCapabilities,
   AgentProbe,
-  ConversationEvent,
   Moment,
   NativeCheckpointEnvelope,
   RecoveryPlan,
 } from "@agent-replay/core";
+import { conversationEventIdentity, suffixPrefixOverlap } from "@agent-replay/core";
 import { runProcess } from "@agent-replay/storage";
 import { findExecutable } from "./executable.js";
 import { ingestTranscript, type TranscriptCursor } from "./transcript.js";
@@ -34,7 +34,15 @@ export abstract class TranscriptAdapterBase {
         diagnostics: [{ level: "error", code: "executable_missing", message: `${this.displayName} was not found on PATH.` }],
       };
     }
-    const versionResult = await runProcess(this.executable, this.versionArgs(), { allowFailure: true });
+    const versionResult = await runProcess(this.executable, this.versionArgs(), {
+      allowFailure: true,
+      timeoutMs: 3_000,
+      maxOutputBytes: 1024 * 1024,
+    }).catch((error) => ({
+      stdout: Buffer.alloc(0),
+      stderr: Buffer.from(error instanceof Error ? error.message : String(error)),
+      exitCode: 1,
+    }));
     const stdout = versionResult.stdout.toString("utf8").trim();
     const stderr = versionResult.stderr.toString("utf8").trim();
     const version = stdout || (versionResult.exitCode === 0 ? stderr : "");
@@ -91,36 +99,36 @@ export abstract class TranscriptAdapterBase {
       };
     }
     const adoptionBoundary = previousCursor?.adoptionBoundary === true;
-    const previousLineCount =
-      previousCursor?.transcriptPath === transcriptPath ? Number(previousCursor.lineCount ?? 0) : 0;
-    let ingested: { events: ConversationEvent[]; lineCount: number; entryId?: string };
-    try {
-      ingested = await ingestTranscript(this.id, transcriptPath, previousLineCount);
-    } catch {
-      ingested = { events: [], lineCount: previousLineCount };
-    }
+    const transcriptCursor =
+      previousCursor?.transcriptPath === transcriptPath
+        ? previousCursor
+        : { transcriptPath, lineCount: 0 };
+    const ingested = await ingestTranscript(this.id, transcriptPath, transcriptCursor);
     if (
       adoptionBoundary &&
       previousCursor?.transcriptPath &&
       previousCursor.transcriptPath !== transcriptPath &&
       ingested.events.length > 0
     ) {
-      const prior = await ingestTranscript(this.id, previousCursor.transcriptPath, 0)
-        .catch(() => ({ events: [] as ConversationEvent[], lineCount: 0 }));
+      const prior = await ingestTranscript(this.id, previousCursor.transcriptPath, 0);
       const overlap = suffixPrefixOverlap(
-        prior.events.map(eventIdentity),
-        ingested.events.map(eventIdentity),
+        prior.events.map(conversationEventIdentity),
+        ingested.events.map(conversationEventIdentity),
       );
       if (overlap > 0) ingested.events = ingested.events.slice(overlap);
     }
     const cursor: TranscriptCursor = {
       transcriptPath,
       lineCount: ingested.lineCount,
+      byteOffset: ingested.byteOffset,
+      fileIdentity: ingested.fileIdentity,
+      fileSize: ingested.fileSize,
       ...(turnId ? { turnId } : {}),
       ...(ingested.entryId ? { entryId: ingested.entryId } : {}),
     };
     return {
       events: ingested.events,
+      ...(ingested.rawDelta ? { rawDelta: ingested.rawDelta } : {}),
       checkpoint: {
         adapterId: this.id,
         nativeSessionId: sessionId,
@@ -134,10 +142,13 @@ export abstract class TranscriptAdapterBase {
   protected async checkpointIsTranscriptTip(checkpoint: NativeCheckpointEnvelope): Promise<boolean> {
     const cursor = asRecord(checkpoint.cursor) as unknown as TranscriptCursor;
     if (!cursor.transcriptPath) return false;
-    const lines = await readFile(cursor.transcriptPath, "utf8")
-      .then((text) => text.split(/\r?\n/).filter((line) => line.trim()).length)
-      .catch(() => -1);
-    return lines === cursor.lineCount;
+    const metadata = await stat(cursor.transcriptPath).catch(() => null);
+    if (!metadata) return false;
+    if (cursor.byteOffset !== undefined && cursor.fileIdentity) {
+      return `${metadata.dev}:${metadata.ino}` === cursor.fileIdentity && metadata.size === cursor.byteOffset;
+    }
+    const tip = await ingestTranscript(this.id, cursor.transcriptPath, 0).catch(() => null);
+    return tip?.lineCount === cursor.lineCount;
   }
 
   protected nativePlan(moment: Moment, checkpoint: NativeCheckpointEnvelope, reason: string): RecoveryPlan {
@@ -177,27 +188,6 @@ export function asRecord(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : {};
-}
-
-function eventIdentity(event: ConversationEvent): string {
-  const value = { ...event } as Record<string, unknown>;
-  delete value.createdAt;
-  return JSON.stringify(value);
-}
-
-function suffixPrefixOverlap(prior: string[], captured: string[]): number {
-  const maximum = Math.min(prior.length, captured.length);
-  for (let size = maximum; size > 0; size -= 1) {
-    let matches = true;
-    for (let index = 0; index < size; index += 1) {
-      if (prior[prior.length - size + index] !== captured[index]) {
-        matches = false;
-        break;
-      }
-    }
-    if (matches) return size;
-  }
-  return 0;
 }
 
 function stringValue(value: unknown): string | null {

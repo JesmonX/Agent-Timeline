@@ -3,6 +3,7 @@ export type TimelineId = string;
 export type ExecutionId = string;
 export type MomentId = string;
 export type WorkspaceId = string;
+export type CaptureAttemptId = string;
 export type ObjectRef = `sha256:${string}`;
 
 export type SourceKind = "git" | "directory";
@@ -15,6 +16,12 @@ export type MomentTrigger =
   | "exit"
   | "manual";
 export type RecoveryFidelity = "native" | "rehydrated" | "workspace-only";
+export type CaptureAttemptStatus =
+  | "preparing"
+  | "committed"
+  | "noop"
+  | "failed"
+  | "abandoned";
 
 export interface Project {
   id: ProjectId;
@@ -32,6 +39,20 @@ export interface Timeline {
   title: string | null;
   titleKind: "temporary" | "derived" | "native" | "manual";
   createdAt: number;
+}
+
+export interface TimelineSummary {
+  timeline: Timeline;
+  lastAgentId: string | null;
+  lastActivity: number;
+  momentCount: number;
+  running: boolean;
+  failedCaptureCount: number;
+}
+
+export interface ManagedNativeSession {
+  agentId: string;
+  nativeSessionId: string;
 }
 
 export interface NativeSessionImport {
@@ -108,6 +129,18 @@ export interface Workspace {
   createdAt: number;
 }
 
+export interface CaptureAttempt {
+  id: CaptureAttemptId;
+  executionId: ExecutionId;
+  parentMomentId: MomentId;
+  trigger: MomentTrigger;
+  status: CaptureAttemptStatus;
+  startedAt: number;
+  completedAt: number | null;
+  errorCode: string | null;
+  errorMessage: string | null;
+}
+
 export interface AgentCapabilities {
   nativeResume: "checkpoint" | "latest" | "none";
   nativeFork: "checkpoint" | "latest" | "none";
@@ -154,11 +187,13 @@ export type ConversationEvent =
       createdAt?: number;
     }
   | {
-      type: "tool.result";
-      tool: string | null;
-      output: unknown;
-      nativeId?: string;
-      createdAt?: number;
+    type: "tool.result";
+    tool: string | null;
+    output: unknown;
+    status?: string;
+    isError?: boolean;
+    nativeId?: string;
+    createdAt?: number;
     }
   | {
       type: "system.event";
@@ -180,6 +215,15 @@ export interface NativeCheckpointEnvelope {
   nativeSessionId: string | null;
   cursor: unknown;
   capturedAt: number;
+}
+
+export interface RawTranscriptDelta {
+  adapterId: string;
+  transcriptPath: string;
+  fileIdentity: string;
+  startOffset: number;
+  endOffset: number;
+  contentSha256: string;
 }
 
 export interface RecoveryReport {

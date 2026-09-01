@@ -5,6 +5,7 @@ import type {
   LaunchSpec,
   Moment,
   NativeCheckpointEnvelope,
+  RawTranscriptDelta,
   RecoveryReport,
 } from "./types.js";
 
@@ -30,6 +31,7 @@ export interface NativeSessionAdapter {
 
 export interface AdapterCaptureResult {
   events: ConversationEvent[];
+  rawDelta?: RawTranscriptDelta;
   checkpoint: NativeCheckpointEnvelope | null;
   nativeSessionId: string | null;
 }

@@ -3,7 +3,7 @@ import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { ClaudeAdapter, CodexAdapter, PiAdapter } from "../packages/adapters/dist/index.js";
+import { ClaudeAdapter, CodexAdapter, PiAdapter, shellCommand } from "../packages/adapters/dist/index.js";
 
 const snapshot = {
   commitOid: "a".repeat(40),
@@ -22,6 +22,17 @@ const moment = {
   trigger: "root",
   createdAt: 1,
 };
+
+test("Windows hook command quoting preserves embedded quotes and trailing backslashes", () => {
+  assert.equal(
+    shellCommand(
+      "C:\\Program Files\\node.exe",
+      ["C:\\Agent Replay\\", 'say "hello"'],
+      "win32",
+    ),
+    '"C:\\Program Files\\node.exe" "C:\\Agent Replay\\\\" "say \\"hello\\""',
+  );
+});
 
 test("adapter launch specs preserve native TUIs and install invocation-scoped observers", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "agr-adapters-"));
@@ -145,9 +156,108 @@ test("Codex transcript capture advances a cursor and exit capture preserves it",
     { type: "user.message", text: "question" },
     { type: "assistant.message", text: "answer" },
   ]);
-  const exit = await adapter.ingestCaptureEvent({ hook_event_name: "exit" }, first.checkpoint);
+  assert.equal(first.checkpoint.cursor.byteOffset, (await readFile(transcript)).byteLength);
+  await writeFile(
+    transcript,
+    `${await readFile(transcript, "utf8")}${JSON.stringify({ type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "follow-up" }] } })}\n`,
+  );
+  const incremental = await adapter.ingestCaptureEvent(
+    { transcript_path: transcript, session_id: "thread", turn_id: "turn-2" },
+    first.checkpoint,
+  );
+  assert.deepEqual(incremental.events, [{ type: "assistant.message", text: "follow-up" }]);
+  assert.equal(incremental.checkpoint.cursor.lineCount, 3);
+  const exit = await adapter.ingestCaptureEvent({ hook_event_name: "exit" }, incremental.checkpoint);
   assert.deepEqual(exit.events, []);
-  assert.deepEqual(exit.checkpoint, first.checkpoint);
+  assert.deepEqual(exit.checkpoint, incremental.checkpoint);
+});
+
+test("Codex app-server fixture correlates dynamic JSON-RPC ids and ignores notifications", { skip: process.platform === "win32" }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agr-codex-rpc-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const executable = join(root, "codex-fixture.sh");
+  await writeFile(executable, `#!/bin/sh
+case "$*" in
+  *--version*) echo "codex-fixture 1" ;;
+  *--help*) echo "app-server fixture" ;;
+  *)
+    IFS= read -r initialize
+    initialize_id=$(node -e 'process.stdout.write(String(JSON.parse(process.argv[1]).id))' "$initialize")
+    echo '{"method":"server/ready","params":{"before":true}}'
+    printf '{"id":%s,"result":{"serverInfo":{"version":"fixture"}}}\n' "$initialize_id"
+    IFS= read -r initialized
+    IFS= read -r request
+    request_id=$(node -e 'process.stdout.write(String(JSON.parse(process.argv[1]).id))' "$request")
+    request_cwd=$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).params.cwd)' "$request")
+    echo '{"method":"thread/status","params":{"id":"notice"}}'
+    printf '{"id":%s,"result":{"data":[{"id":"thread-1","cwd":"%s","name":"Fixture","updatedAt":10}]}}\n' "$request_id" "$request_cwd"
+    ;;
+esac
+`);
+  await chmod(executable, 0o755);
+  const previous = process.env.AGENT_REPLAY_CODEX_BIN;
+  t.after(() => setOrDelete("AGENT_REPLAY_CODEX_BIN", previous));
+  process.env.AGENT_REPLAY_CODEX_BIN = executable;
+
+  const adapter = new CodexAdapter();
+  const probe = await adapter.probe();
+  assert.equal(probe.executable, executable);
+  assert.equal(probe.ready, true);
+  const sessions = await adapter.sessions.discover({ cwd: root, limit: 10 });
+  assert.equal(sessions.length, 1);
+  assert.equal(sessions[0].nativeSessionId, "thread-1");
+});
+
+test("Claude help fixture detects the safe fork contract", { skip: process.platform === "win32" }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agr-claude-contract-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const executable = join(root, "claude-fixture.sh");
+  await writeFile(executable, `#!/bin/sh
+case "$*" in
+  *--version*) echo "claude-fixture 1" ;;
+  *--help*) echo "--fork-session --plugin-dir" ;;
+esac
+`);
+  await chmod(executable, 0o755);
+  const previous = process.env.AGENT_REPLAY_CLAUDE_BIN;
+  t.after(() => setOrDelete("AGENT_REPLAY_CLAUDE_BIN", previous));
+  process.env.AGENT_REPLAY_CLAUDE_BIN = executable;
+  const adapter = new ClaudeAdapter();
+  const probe = await adapter.probe();
+  assert.equal(probe.executable, executable);
+  assert.ok(
+    probe.diagnostics.some((item) => item.code === "tip_fork_ready" && item.level === "ok"),
+    JSON.stringify(probe.diagnostics),
+  );
+});
+
+test("transcript capture retains an incomplete tail until its newline arrives", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "agr-transcript-tail-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const transcript = join(root, "codex.jsonl");
+  const complete = JSON.stringify({
+    type: "response_item",
+    payload: { type: "message", role: "user", content: [{ type: "input_text", text: "complete" }] },
+  });
+  const partial = JSON.stringify({
+    type: "response_item",
+    payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: "deferred" }] },
+  });
+  const splitAt = Math.floor(partial.length / 2);
+  await writeFile(transcript, `${complete}\n${partial.slice(0, splitAt)}`);
+
+  const adapter = new CodexAdapter();
+  const first = await adapter.ingestCaptureEvent({ transcript_path: transcript }, null);
+  assert.deepEqual(first.events, [{ type: "user.message", text: "complete" }]);
+  assert.equal(first.checkpoint.cursor.byteOffset, Buffer.byteLength(`${complete}\n`));
+  assert.equal(first.checkpoint.cursor.lineCount, 1);
+
+  await writeFile(transcript, `${complete}\n${partial}\n`);
+  const second = await adapter.ingestCaptureEvent({ transcript_path: transcript }, first.checkpoint);
+  assert.deepEqual(second.events, [{ type: "assistant.message", text: "deferred" }]);
+  assert.equal(second.checkpoint.cursor.lineCount, 2);
+  const third = await adapter.ingestCaptureEvent({ transcript_path: transcript }, second.checkpoint);
+  assert.deepEqual(third.events, []);
 });
 
 test("native adoption drops inherited transcript events and captures only the new continuation", async (t) => {

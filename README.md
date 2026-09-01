@@ -73,11 +73,35 @@ only events after that boundary enter Agent Replay's canonical conversation.
 
 ## Snapshot policy
 
-Git snapshots preserve tracked files, nonignored untracked files, executable
-bits, symlinks, HEAD, and the ordinary Git index. Agent Replay stores all
-required Git objects in its own bare repository, so it does not create refs or
-worktrees in the source repository. Ignored files are excluded unless explicitly
-allowlisted in `config.toml`; see [Configuration](docs/configuration.md).
+Git and non-Git directories use the same content-addressed snapshot engine: an
+Agent Replay-owned bare Git repository and a persistent external shadow index.
+The source directory is never initialized or modified as a Git repository, and
+a restored non-Git directory contains no `.git` metadata. Capture and restore
+use batched Git plumbing in both modes.
+
+Git projects additionally preserve HEAD and the ordinary Git index. Both modes
+preserve nonignored files, executable bits, and symlinks. Ignored files are
+excluded unless explicitly allowlisted in `config.toml`; see
+[Configuration](docs/configuration.md). Nested Git metadata in a non-Git tree
+uses a single streaming `git fast-import` fallback so it cannot be collapsed to
+a gitlink; the nested metadata itself is excluded. Root and nested `.gitignore`
+files, repository `info/exclude`, and global excludes are honored.
+
+The included benchmark restores a new execution workspace on every round, then
+measures its first capture after a single-file change. A 50,000-file workspace
+must keep this lifecycle-realistic p95 below five seconds in both modes:
+
+```bash
+pnpm bench:snapshot -- git 50000 5
+pnpm bench:snapshot -- directory 50000 5
+```
+
+Only the newest successfully captured workspace is retained per Timeline.
+`agr gc` is dry-run by default; `agr gc --apply` also quarantines unreachable
+content objects for seven days before deletion, removes stale shadow/restore
+indexes, and compacts large Git object stores. Failed capture attempts remain
+visible in the TUI and `agr doctor`. Doctor is shallow by default;
+`agr doctor --deep` adds Git fsck and complete conversation traversal.
 
 ## Development
 

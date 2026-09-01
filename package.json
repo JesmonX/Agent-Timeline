@@ -15,17 +15,20 @@
     "node": ">=22.13.0"
   },
   "scripts": {
-    "build": "tsc -b && esbuild packages/cli/src/bin.ts --bundle --platform=node --format=esm --target=node22 --external:ink --external:react --external:'react/*' --outfile=dist/agr.js",
+    "build": "tsc -b && esbuild packages/cli/src/bin.ts --bundle --platform=node --format=esm --target=node22 --external:ink --external:react --external:'react/*' --outfile=dist/agr.js && esbuild packages/cli/src/capture-client.ts --bundle --platform=node --format=esm --target=node22 --outfile=dist/capture-client.js && esbuild packages/storage/src/sqlite-worker.ts --bundle --platform=node --format=esm --target=node22 --external:better-sqlite3 --outfile=dist/sqlite-worker.js",
     "clean": "tsc -b --clean",
     "typecheck": "tsc -b --pretty false",
     "test": "pnpm build && node --test tests/*.test.mjs",
-    "agr": "node --no-warnings=ExperimentalWarning --import tsx packages/cli/src/bin.ts"
+    "bench:snapshot": "pnpm build && node benchmarks/snapshot.mjs",
+    "agr": "node --import tsx packages/cli/src/bin.ts"
   },
   "dependencies": {
+    "better-sqlite3": "12.4.1",
     "ink": "^7.1.1",
     "react": "^19.2.8"
   },
   "devDependencies": {
+    "@types/better-sqlite3": "^9.6.0",
     "@types/node": "^24.0.0",
     "esbuild": "^0.28.2",
     "tsx": "^4.20.0",

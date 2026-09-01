@@ -7,7 +7,7 @@ import {
   type NativeCheckpointEnvelope,
 } from "@agent-replay/core";
 import { executionLeaseStatus } from "@agent-replay/runtime";
-import { runProcess } from "@agent-replay/storage";
+import { maintainStoredObjects, runProcess } from "@agent-replay/storage";
 import type { ParsedArgs } from "./args.js";
 import { optionString, output } from "./args.js";
 import { currentProject, resolveTimeline } from "./context.js";
@@ -19,11 +19,13 @@ export async function launch(
   agentId: string,
   parsed: ParsedArgs,
   entrypoint: string,
+  captureEntrypoint?: string,
 ): Promise<void> {
   const result = await services.runtime.startAgent({
     rootPath: resolve(optionString(parsed, "cwd") ?? process.cwd()),
     agentId,
     cliEntrypoint: entrypoint,
+    ...(captureEntrypoint ? { captureEntrypoint } : {}),
     ...(optionString(parsed, "timeline") ? { timelineId: optionString(parsed, "timeline")! } : {}),
     ...(optionString(parsed, "from") ? { fromMomentId: optionString(parsed, "from")! } : {}),
     ...(optionString(parsed, "title") ? { title: optionString(parsed, "title")! } : {}),
@@ -71,8 +73,13 @@ export async function listAgents(services: Services, parsed: ParsedArgs): Promis
 }
 
 export async function doctor(services: Services, parsed: ParsedArgs): Promise<void> {
+  const deep = parsed.options.has("deep");
   const probes = await Promise.all(services.adapters.list().map((adapter) => adapter.probe()));
   const git = await runProcess("git", ["--version"], { allowFailure: true });
+  const integrity = await services.repository.integrityCheck();
+  const failedCaptures = (await services.repository.listCaptureAttempts())
+    .filter((attempt) => attempt.status === "failed" || attempt.status === "abandoned")
+    .slice(0, 20);
   const diagnostics: Array<{
     component: string;
     level: "ok" | "warning" | "error";
@@ -80,7 +87,7 @@ export async function doctor(services: Services, parsed: ParsedArgs): Promise<vo
     message: string;
   }> = [
     { component: "State", level: "ok", message: services.layout.root },
-    ...services.repository.integrityCheck().map((result) => ({
+    ...integrity.map((result) => ({
       component: "SQLite",
       level: result === "ok" ? "ok" as const : "error" as const,
       code: "integrity_check",
@@ -95,8 +102,14 @@ export async function doctor(services: Services, parsed: ParsedArgs): Promise<vo
     ...probes.flatMap((probe) =>
       probe.diagnostics.map((item) => ({ component: probe.displayName, ...item })),
     ),
+    ...failedCaptures.map((attempt) => ({
+        component: `Capture ${shortId(attempt.id)}`,
+        level: "warning" as const,
+        code: attempt.errorCode ?? "capture_failed",
+        message: attempt.errorMessage ?? `capture status=${attempt.status}`,
+      })),
   ];
-  for (const project of services.repository.listProjects()) {
+  for (const project of await services.repository.listProjects()) {
     const exists = await lstat(project.snapshotRepoPath).then(() => true).catch(() => false);
     diagnostics.push({
       component: `Snapshot ${shortId(project.id)}`,
@@ -104,7 +117,7 @@ export async function doctor(services: Services, parsed: ParsedArgs): Promise<vo
       code: "snapshot_repo",
       message: exists ? project.snapshotRepoPath : `missing: ${project.snapshotRepoPath}`,
     });
-    if (exists) {
+    if (exists && deep) {
       const fsck = await runProcess(
         "git",
         ["--git-dir", project.snapshotRepoPath, "fsck", "--no-dangling"],
@@ -117,7 +130,7 @@ export async function doctor(services: Services, parsed: ParsedArgs): Promise<vo
         message: fsck.exitCode === 0 ? "Git object graph is valid." : fsck.stderr.toString("utf8").trim(),
       });
     }
-    for (const workspace of services.repository.listWorkspaces(project.id)) {
+    for (const workspace of await services.repository.listWorkspaces(project.id)) {
       if (workspace.status !== "ready") continue;
       const workspaceExists = await lstat(workspace.path).then(() => true).catch(() => false);
       if (!workspaceExists) {
@@ -129,12 +142,15 @@ export async function doctor(services: Services, parsed: ParsedArgs): Promise<vo
         });
       }
     }
-    for (const timeline of services.repository.listTimelines(project.id)) {
+    for (const timeline of await services.repository.listTimelines(project.id)) {
       const active = timeline.activeMomentId
-        ? services.repository.getMoment(timeline.activeMomentId)
+        ? await services.repository.getMoment(timeline.activeMomentId)
         : null;
       if (active) {
-        await services.conversations.read(active.conversationRef).catch((error) => {
+        const verifyConversation = deep
+          ? services.conversations.read(active.conversationRef)
+          : services.conversations.tail(active.conversationRef, 1);
+        await verifyConversation.catch((error) => {
           diagnostics.push({
             component: `Timeline ${shortId(timeline.id)}`,
             level: "error",
@@ -165,7 +181,7 @@ export async function doctor(services: Services, parsed: ParsedArgs): Promise<vo
           }
         }
       }
-      const execution = services.repository.findRunningExecution(timeline.id);
+      const execution = await services.repository.findRunningExecution(timeline.id);
       if (!execution) continue;
       const lease = await executionLeaseStatus(services.layout, execution.id);
       diagnostics.push({
@@ -192,9 +208,10 @@ export async function sessions(services: Services, parsed: ParsedArgs): Promise<
     output(parsed, [], "No Agent Replay project for this directory.");
     return;
   }
-  const rows = services.repository.listTimelines(project.id).flatMap((timeline) =>
-    services.repository.listExecutions(timeline.id).map((execution) => ({ timeline, execution })),
-  );
+  const timelines = await services.repository.listTimelines(project.id);
+  const rows = (await Promise.all(timelines.map(async (timeline) =>
+    (await services.repository.listExecutions(timeline.id)).map((execution) => ({ timeline, execution })),
+  ))).flat();
   const text =
     rows.length === 0
       ? "No executions."
@@ -209,11 +226,12 @@ export async function sessions(services: Services, parsed: ParsedArgs): Promise<
 
 export async function history(services: Services, parsed: ParsedArgs): Promise<void> {
   const { timeline } = await resolveTimeline(services, parsed);
-  const tree = new TimelineService(services.repository).tree(timeline.id);
+  const tree = await new TimelineService(services.repository).tree(timeline.id);
+  const moments = await services.repository.listMoments(timeline.id);
   output(
     parsed,
-    { timeline, moments: services.repository.listMoments(timeline.id) },
-    renderHistory(tree, timeline.activeMomentId, services.repository),
+    { timeline, moments },
+    await renderHistory(tree, timeline.activeMomentId, services.repository),
   );
 }
 
@@ -221,8 +239,8 @@ export async function inspectMoment(services: Services, parsed: ParsedArgs): Pro
   const prefix = parsed.positionals[1];
   if (!prefix) throw new AgentReplayError("missing_moment", "Usage: agr inspect <moment>");
   const { timeline } = await resolveTimeline(services, parsed);
-  const moment = services.repository.resolveMoment(prefix, timeline.id);
-  const execution = services.repository.getExecution(moment.executionId);
+  const moment = await services.repository.resolveMoment(prefix, timeline.id);
+  const execution = await services.repository.getExecution(moment.executionId);
   const manifest = await services.snapshots.readManifest(moment.snapshotRef);
   const targetAgent = optionString(parsed, "agent") ?? execution?.agentId;
   let recovery = null;
@@ -263,14 +281,15 @@ export async function restart(
   services: Services,
   parsed: ParsedArgs,
   entrypoint: string,
+  captureEntrypoint?: string,
 ): Promise<void> {
   const prefix = parsed.positionals[1];
   if (!prefix) {
     throw new AgentReplayError("missing_moment", "Usage: agr restart <moment> [--agent <name>]");
   }
   const { project, timeline } = await resolveTimeline(services, parsed);
-  const moment = services.repository.resolveMoment(prefix, timeline.id);
-  const sourceExecution = services.repository.getExecution(moment.executionId);
+  const moment = await services.repository.resolveMoment(prefix, timeline.id);
+  const sourceExecution = await services.repository.getExecution(moment.executionId);
   const agentId = optionString(parsed, "agent") ?? sourceExecution?.agentId;
   if (!agentId) throw new AgentReplayError("agent_unknown", "Specify --agent for this Moment.");
   await launch(
@@ -287,6 +306,7 @@ export async function restart(
       ]),
     },
     entrypoint,
+    captureEntrypoint,
   );
 }
 
@@ -294,14 +314,14 @@ export async function switchMoment(services: Services, parsed: ParsedArgs): Prom
   const prefix = parsed.positionals[1];
   if (!prefix) throw new AgentReplayError("missing_moment", "Usage: agr switch <moment>");
   const { timeline } = await resolveTimeline(services, parsed);
-  const moment = services.repository.resolveMoment(prefix, timeline.id);
-  const updated = new TimelineService(services.repository).switchActive(timeline.id, moment.id);
+  const moment = await services.repository.resolveMoment(prefix, timeline.id);
+  const updated = await new TimelineService(services.repository).switchActive(timeline.id, moment.id);
   output(parsed, updated, `Current Moment is now ${shortId(moment.id)}. No workspace was changed.`);
 }
 
 export async function checkpoint(services: Services, parsed: ParsedArgs): Promise<void> {
   const { timeline } = await resolveTimeline(services, parsed);
-  const execution = services.repository.findRunningExecution(timeline.id);
+  const execution = await services.repository.findRunningExecution(timeline.id);
   if (!execution) {
     throw new AgentReplayError("no_running_execution", "This Timeline has no running Execution.");
   }
@@ -340,7 +360,8 @@ export function config(services: Services, parsed: ParsedArgs): void {
 }
 
 export async function garbageCollect(services: Services, parsed: ParsedArgs): Promise<void> {
-  const workspaces = services.repository.listWorkspaces();
+  const apply = parsed.options.has("apply");
+  const workspaces = await services.repository.listWorkspaces();
   const live = workspaces.filter((workspace) => workspace.status !== "orphaned" && workspace.status !== "removed");
   const referenced = new Set(live.map((workspace) => resolve(workspace.path)));
   const candidates: string[] = [];
@@ -351,25 +372,40 @@ export async function garbageCollect(services: Services, parsed: ParsedArgs): Pr
       if (!referenced.has(path)) candidates.push(path);
     }
   }
-  if (parsed.options.has("apply")) {
+  if (apply) {
     const recordsByPath = new Map(workspaces.map((workspace) => [resolve(workspace.path), workspace]));
     for (const path of candidates) {
       const record = recordsByPath.get(path);
-      const project = record ? services.repository.getProject(record.projectId) : null;
+      const project = record ? await services.repository.getProject(record.projectId) : null;
       if (record && project) {
         await services.snapshots.removeWorkspace(project, path);
-        services.repository.updateWorkspaceStatus(record.id, "removed");
+        await services.repository.updateWorkspaceStatus(record.id, "removed");
       } else {
         await rm(path, { recursive: true, force: true });
       }
     }
   }
-  const verb = parsed.options.has("apply") ? "Removed" : "Would remove";
+  const objectReport = await maintainStoredObjects(
+    services.repository,
+    services.objects,
+    services.layout,
+    apply,
+  );
+  const verb = apply ? "Removed" : "Would remove";
+  const objectSummary = [
+    `${objectReport.reachableObjects} reachable content objects`,
+    `${objectReport.unreachableObjects.length} old unreachable objects${apply ? " quarantined" : ""}`,
+    `${objectReport.deletedObjects.length} expired quarantined objects${apply ? " deleted" : ""}`,
+    `${objectReport.recoveredPreparedRefs.length} prepared snapshot refs${apply ? " recovered" : " recoverable"}`,
+    `${objectReport.removedPreparedRefs.length} stale prepared refs${apply ? " removed" : " removable"}`,
+    `${objectReport.staleIndexFiles.length} stale snapshot indexes${apply ? " removed" : " removable"}`,
+    `${objectReport.repackedSnapshotRepos.length} snapshot repositories${apply ? " repacked" : " need repacking"}`,
+  ].join(", ");
   output(
     parsed,
-    { applied: parsed.options.has("apply"), candidates },
+    { applied: apply, workspaceCandidates: candidates, objects: objectReport },
     candidates.length === 0
-      ? "No orphaned workspace directories."
-      : `${verb}:\n${candidates.join("\n")}${parsed.options.has("apply") ? "" : "\nRun agr gc --apply to remove them."}`,
+      ? `No orphaned workspace directories.\n${objectSummary}`
+      : `${verb}:\n${candidates.join("\n")}\n${objectSummary}${apply ? "" : "\nRun agr gc --apply to remove them."}`,
   );
 }

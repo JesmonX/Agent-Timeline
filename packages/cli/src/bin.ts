@@ -17,12 +17,13 @@ import {
   sessions,
   switchMoment,
 } from "./commands.js";
-import { createServices, type Services } from "./services.js";
+import { createServices, withServicesLifetime, type Services } from "./services.js";
 
 const AGENTS = ["codex", "claude", "pi"] as const;
 const entrypoint = process.argv[1]
   ? resolve(process.argv[1])
   : fileURLToPath(import.meta.url);
+const captureEntrypoint = fileURLToPath(new URL("./capture-client.js", import.meta.url));
 
 async function main(): Promise<void> {
   const parsed = parseArgs(process.argv.slice(2));
@@ -32,24 +33,33 @@ async function main(): Promise<void> {
     return;
   }
   const services = await createServices();
-  if (command === "__capture") return captureHook(services, parsed);
-  if (!command) return interactive(services, parsed);
-  if (AGENTS.includes(command as (typeof AGENTS)[number])) {
-    return launch(services, command, parsed, entrypoint);
-  }
-  switch (command) {
-    case "agents": return listAgents(services, parsed);
-    case "doctor": return doctor(services, parsed);
-    case "sessions": return sessions(services, parsed);
-    case "history": return history(services, parsed);
-    case "inspect": return inspectMoment(services, parsed);
-    case "restart": return restart(services, parsed, entrypoint);
-    case "switch": return switchMoment(services, parsed);
-    case "checkpoint": return checkpoint(services, parsed);
-    case "config": return config(services, parsed);
-    case "gc": return garbageCollect(services, parsed);
-    default: throw new AgentReplayError("unknown_command", `Unknown command: ${command}`);
-  }
+  await withServicesLifetime(services, async () => {
+    if (command === "__capture") {
+      await captureHook(services, parsed);
+      return;
+    }
+    if (!command) {
+      await interactive(services, parsed);
+      return;
+    }
+    if (AGENTS.includes(command as (typeof AGENTS)[number])) {
+      await launch(services, command, parsed, entrypoint, captureEntrypoint);
+      return;
+    }
+    switch (command) {
+      case "agents": await listAgents(services, parsed); break;
+      case "doctor": await doctor(services, parsed); break;
+      case "sessions": await sessions(services, parsed); break;
+      case "history": await history(services, parsed); break;
+      case "inspect": await inspectMoment(services, parsed); break;
+      case "restart": await restart(services, parsed, entrypoint, captureEntrypoint); break;
+      case "switch": await switchMoment(services, parsed); break;
+      case "checkpoint": await checkpoint(services, parsed); break;
+      case "config": config(services, parsed); break;
+      case "gc": await garbageCollect(services, parsed); break;
+      default: throw new AgentReplayError("unknown_command", `Unknown command: ${command}`);
+    }
+  });
 }
 
 async function interactive(
@@ -61,7 +71,7 @@ async function interactive(
     return;
   }
   const { runTui } = await import("./tui/run.js");
-  await runTui(services, entrypoint);
+  await runTui(services, entrypoint, captureEntrypoint);
 }
 
 async function captureHook(
@@ -111,7 +121,7 @@ function printHelp(): void {
 Usage:
   agr                           Open the interactive conversation dashboard
   agr [codex|claude|pi] [--prompt TEXT]
-  agr agents | doctor | sessions | history
+  agr agents | doctor [--deep] | sessions | history
   agr inspect <moment>
   agr restart <moment> [--agent NAME]
   agr switch <moment>
@@ -128,13 +138,22 @@ Common options:
 `);
 }
 
-main().catch((error: unknown) => {
+try {
+  await main();
+} catch (error: unknown) {
   if (process.argv[2] === "__capture") {
     process.stdout.write(JSON.stringify({ continue: true }));
     process.exitCode = 0;
-    return;
+  } else {
+    const code = error instanceof AgentReplayError ? error.code : "unexpected_error";
+    console.error(`agr: ${formatError(error)} [${code}]`);
+    process.exitCode = 1;
   }
-  const code = error instanceof AgentReplayError ? error.code : "unexpected_error";
-  console.error(`agr: ${formatError(error)} [${code}]`);
-  process.exitCode = 1;
-});
+} finally {
+  await Promise.all([flushStream(process.stdout), flushStream(process.stderr)]);
+}
+
+function flushStream(stream: NodeJS.WriteStream): Promise<void> {
+  if (stream.destroyed || stream.writableEnded) return Promise.resolve();
+  return new Promise((resolve, reject) => stream.write("", (error) => error ? reject(error) : resolve()));
+}

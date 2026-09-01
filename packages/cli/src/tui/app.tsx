@@ -41,6 +41,21 @@ type Screen =
 type InputMode =
   | { kind: "search"; value: string }
   | { kind: "rename"; value: string; timelineId: string }
+  | {
+      kind: "continuePrompt";
+      value: string;
+      timelineId: string;
+      momentId: string;
+      agentId: string;
+    }
+  | {
+      kind: "continueArgs";
+      value: string;
+      timelineId: string;
+      momentId: string;
+      agentId: string;
+      initialPrompt?: string;
+    }
   | null;
 
 interface AppProps {
@@ -61,18 +76,16 @@ export function App({ application }: AppProps) {
   const [query, setQuery] = useState("");
   const [busy, setBusy] = useState(true);
   const [message, setMessage] = useState<{ kind: "info" | "error"; text: string } | null>(null);
-  const [languagePreference, setLanguagePreference] = useState<LanguagePreference>(
-    application.languagePreference(),
-  );
+  const [languagePreference, setLanguagePreference] = useState<LanguagePreference>("auto");
   const language = effectiveLanguage(languagePreference);
   const t = translator(language);
   const compact = columns < 100;
   const contentHeight = Math.max(8, rows - 7);
 
-  const refreshHome = useCallback(async (focusTimelineId?: string) => {
+  const refreshHome = useCallback(async (focusTimelineId?: string, forceRefresh = false) => {
     setBusy(true);
     try {
-      const model = await application.loadHome();
+      const model = await application.loadHome(forceRefresh);
       setHome(model);
       if (focusTimelineId) {
         const index = model.conversations.findIndex(
@@ -89,7 +102,7 @@ export function App({ application }: AppProps) {
 
   const openTimeline = useCallback(async (timelineId: string, focusMomentId?: string) => {
     try {
-      const model = application.loadTimeline(timelineId);
+      const model = await application.loadTimeline(timelineId);
       setTimeline(model);
       const focus = focusMomentId ?? model.timeline.activeMomentId;
       const index = model.moments.findIndex((moment) => moment.id === focus);
@@ -101,6 +114,10 @@ export function App({ application }: AppProps) {
   }, [application]);
 
   useEffect(() => { void refreshHome(); }, [refreshHome]);
+
+  useEffect(() => {
+    void application.languagePreference().then(setLanguagePreference);
+  }, [application]);
 
   useEffect(() => {
     if (!message || busy) return;
@@ -144,7 +161,7 @@ export function App({ application }: AppProps) {
       });
       const outcome = holder.outcome;
       if (!outcome) throw new Error("Agent execution did not return a result.");
-      await refreshHome(outcome.timelineId);
+      await refreshHome(outcome.timelineId, true);
       await openTimeline(outcome.timelineId);
       setMessage({
         kind: outcome.exitCode === 0 ? "info" : "error",
@@ -173,14 +190,41 @@ export function App({ application }: AppProps) {
         if (inputMode.kind === "search") {
           setQuery(inputMode.value);
           setSelected(0);
-        } else {
+        } else if (inputMode.kind === "rename") {
           try {
-            application.renameTimeline(inputMode.timelineId, inputMode.value);
-            void openTimeline(inputMode.timelineId);
-            setMessage({ kind: "info", text: t("renamed") });
+            void application.renameTimeline(inputMode.timelineId, inputMode.value)
+              .then(() => openTimeline(inputMode.timelineId))
+              .then(() => setMessage({ kind: "info", text: t("renamed") }))
+              .catch((error) => setMessage({ kind: "error", text: errorText(error) }));
           } catch (error) {
+            setInputMode(null);
             setMessage({ kind: "error", text: errorText(error) });
           }
+        } else if (inputMode.kind === "continuePrompt") {
+          const { value, ...target } = inputMode;
+          setInputMode({
+            kind: "continueArgs",
+            value: "",
+            timelineId: target.timelineId,
+            momentId: target.momentId,
+            agentId: target.agentId,
+            ...(value ? { initialPrompt: value } : {}),
+          });
+          return;
+        } else {
+          try {
+            const agentArgs = parseAgentArgumentLine(inputMode.value);
+            const { timelineId, momentId, agentId, initialPrompt } = inputMode;
+            setInputMode(null);
+            void runAgent(() => application.continueMoment(timelineId, momentId, agentId, {
+              ...(initialPrompt ? { initialPrompt } : {}),
+              ...(agentArgs.length > 0 ? { agentArgs } : {}),
+            }));
+          } catch (error) {
+            setInputMode(null);
+            setMessage({ kind: "error", text: errorText(error) });
+          }
+          return;
         }
         setInputMode(null);
         return;
@@ -217,7 +261,7 @@ export function App({ application }: AppProps) {
         return;
       }
       if (input === "?") return setScreen({ kind: "help", returnTo: screen });
-      if (input === "r") return void refreshHome();
+      if (input === "r") return void refreshHome(undefined, true);
       if (key.upArrow || input === "k") return setSelected((value) => moveIndex(value, homeEntries.length, -1));
       if (key.downArrow || input === "j") return setSelected((value) => moveIndex(value, homeEntries.length, 1));
       if (key.return) {
@@ -247,9 +291,10 @@ export function App({ application }: AppProps) {
       }
       if (input === "s") {
         try {
-          application.switchMoment(timeline.timeline.id, moment.id);
-          void openTimeline(timeline.timeline.id, moment.id);
-          setMessage({ kind: "info", text: t("switched") });
+          void application.switchMoment(timeline.timeline.id, moment.id)
+            .then(() => openTimeline(timeline.timeline.id, moment.id))
+            .then(() => setMessage({ kind: "info", text: t("switched") }))
+            .catch((error) => setMessage({ kind: "error", text: errorText(error) }));
         } catch (error) {
           setMessage({ kind: "error", text: errorText(error) });
         }
@@ -260,6 +305,16 @@ export function App({ application }: AppProps) {
         setScreen({
           kind: "agents",
           action: { kind: "continue", timelineId: timeline.timeline.id, momentId: moment.id },
+        });
+        return;
+      }
+      if (input === "p") {
+        setInputMode({
+          kind: "continuePrompt",
+          value: "",
+          timelineId: timeline.timeline.id,
+          momentId: moment.id,
+          agentId: moment.agentId,
         });
         return;
       }
@@ -311,7 +366,8 @@ export function App({ application }: AppProps) {
       if (key.downArrow || input === "j") return setSelected((value) => moveIndex(value, options.length, 1));
       if (key.return) {
         const value = options[clampIndex(selected, options.length)] ?? "auto";
-        application.setLanguagePreference(value);
+        void application.setLanguagePreference(value)
+          .catch((error) => setMessage({ kind: "error", text: errorText(error) }));
         setLanguagePreference(value);
         setScreen({ kind: "home" });
       }
@@ -343,7 +399,7 @@ export function App({ application }: AppProps) {
       {body}
       <Box height={1} paddingX={1}>
         {inputMode
-          ? <Text color="cyan">{inputMode.kind === "search" ? t("filterPrompt") : t("titlePrompt")}: {inputMode.value}█</Text>
+          ? <Text color="cyan">{inputLabel(inputMode.kind, t)}: {inputMode.value}█</Text>
           : message
             ? <Text color={message.kind === "error" ? "red" : "green"}>{truncate(message.text, columns - 2)}</Text>
             : <Text dimColor>{footerFor(screen, t)}</Text>}
@@ -392,7 +448,7 @@ export function HomeView({ model, entries, selected, compact, height, t, query }
           ? entry.title
           : entry.title ?? entry.preview ?? shortId(entry.nativeSessionId);
         const metadata = entry.kind === "managed"
-          ? `${entry.agentId ?? "-"}  ${entry.momentCount} ${t("moments")}  ${relativeTime(entry.lastActivity)}${entry.running ? `  ${t("running")}` : ""}`
+          ? `${entry.agentId ?? "-"}  ${entry.momentCount} ${t("moments")}  ${relativeTime(entry.lastActivity)}${entry.running ? `  ${t("running")}` : ""}${entry.failedCaptureCount > 0 ? `  !${entry.failedCaptureCount}` : ""}`
           : `${entry.agentId}  ${t("unmanaged")}  ${relativeTime(entry.updatedAt)}`;
         return (
           <Box key={`${entry.kind}-${entry.kind === "managed" ? entry.timelineId : entry.nativeSessionId}`} flexDirection="column">
@@ -611,6 +667,56 @@ function footerFor(screen: Screen, t: T): string {
   if (screen.kind === "timeline") return t("helpTimeline");
   if (screen.kind === "native") return t("helpNative");
   return t("pressEsc");
+}
+
+function inputLabel(kind: NonNullable<InputMode>["kind"], t: T): string {
+  if (kind === "search") return t("filterPrompt");
+  if (kind === "rename") return t("titlePrompt");
+  if (kind === "continuePrompt") return t("continuePrompt");
+  return t("agentArgsPrompt");
+}
+
+export function parseAgentArgumentLine(line: string): string[] {
+  const args: string[] = [];
+  let value = "";
+  let quote: "'" | '"' | null = null;
+  let started = false;
+  for (let index = 0; index < line.length; index += 1) {
+    const character = line[index]!;
+    if (!quote && /\s/.test(character)) {
+      if (started) {
+        args.push(value);
+        value = "";
+        started = false;
+      }
+      continue;
+    }
+    if (character === "'" || character === '"') {
+      if (!quote) {
+        quote = character;
+        started = true;
+        continue;
+      }
+      if (quote === character) {
+        quote = null;
+        continue;
+      }
+    }
+    if (character === "\\" && quote !== "'") {
+      const next = line[index + 1];
+      if (next && (/\s/.test(next) || next === "\\" || next === "'" || next === '"')) {
+        value += next;
+        started = true;
+        index += 1;
+        continue;
+      }
+    }
+    value += character;
+    started = true;
+  }
+  if (quote) throw new Error("Unclosed quote in agent arguments.");
+  if (started) args.push(value);
+  return args;
 }
 
 function fidelityColor(value: string | undefined): "green" | "yellow" | "red" {

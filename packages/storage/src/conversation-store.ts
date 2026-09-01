@@ -1,13 +1,35 @@
-import type { ConversationEvent, ConversationRef, ObjectRef } from "@agent-replay/core";
+import type {
+  ConversationEvent,
+  ConversationRef,
+  ObjectRef,
+  RawTranscriptDelta,
+} from "@agent-replay/core";
 import { ObjectStore } from "./object-store.js";
 
-interface ConversationManifest {
+interface ConversationManifestV1 {
   version: 1;
   parent: ObjectRef | null;
   chunk: ObjectRef;
   chunkEventCount: number;
   totalEventCount: number;
 }
+
+interface ConversationManifestV2 {
+  version: 2;
+  parent: ObjectRef | null;
+  chunk: ObjectRef;
+  chunkEventCount: number;
+  totalEventCount: number;
+  rawTranscript: {
+    contentRef: ObjectRef;
+    adapterId: string;
+    fileIdentity: string;
+    startOffset: number;
+    endOffset: number;
+  } | null;
+}
+
+type ConversationManifest = ConversationManifestV1 | ConversationManifestV2;
 
 export class ConversationStore {
   constructor(private readonly objects: ObjectStore) {}
@@ -16,16 +38,36 @@ export class ConversationStore {
     return { manifestRef: null, eventCount: 0 };
   }
 
-  async append(parent: ConversationRef, events: ConversationEvent[]): Promise<ConversationRef> {
-    if (events.length === 0) return parent;
+  async append(
+    parent: ConversationRef,
+    events: ConversationEvent[],
+    rawDelta?: RawTranscriptDelta,
+  ): Promise<ConversationRef> {
+    if (events.length === 0 && !rawDelta) return parent;
     const chunk = await this.objects.putJson({ version: 1, events });
+    const rawTranscript = rawDelta
+      ? {
+          contentRef: await this.objects.putFileRange(
+            rawDelta.transcriptPath,
+            rawDelta.startOffset,
+            rawDelta.endOffset,
+            rawDelta.fileIdentity,
+            rawDelta.contentSha256,
+          ),
+          adapterId: rawDelta.adapterId,
+          fileIdentity: rawDelta.fileIdentity,
+          startOffset: rawDelta.startOffset,
+          endOffset: rawDelta.endOffset,
+        }
+      : null;
     const totalEventCount = parent.eventCount + events.length;
     const manifestRef = await this.objects.putJson({
-      version: 1,
+      version: 2,
       parent: parent.manifestRef,
       chunk,
       chunkEventCount: events.length,
       totalEventCount,
+      rawTranscript,
     } satisfies ConversationManifest);
     return { manifestRef, eventCount: totalEventCount };
   }

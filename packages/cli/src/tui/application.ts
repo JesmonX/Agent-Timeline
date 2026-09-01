@@ -22,6 +22,7 @@ export interface ManagedConversationItem {
   lastActivity: number;
   momentCount: number;
   running: boolean;
+  failedCaptureCount: number;
 }
 
 export interface NativeConversationItem extends NativeSessionSummary {
@@ -70,76 +71,96 @@ export interface LaunchOutcome {
 export type LanguagePreference = "auto" | "zh-CN" | "en";
 
 export class TuiApplication {
+  private probeCache: { expiresAt: number; value: AgentProbe[] } | null = null;
+  private readonly discoveryCache = new Map<string, {
+    expiresAt: number;
+    value: NativeSessionSummary[][];
+    diagnostics: string[];
+  }>();
+
   constructor(
     private readonly services: Services,
     private readonly entrypoint: string,
+    private readonly captureEntrypoint?: string,
   ) {}
 
-  async loadHome(): Promise<HomeModel> {
+  async loadHome(forceRefresh = false): Promise<HomeModel> {
     const detected = await detectSource(process.cwd());
     const existingProject = await currentProject(this.services, false);
     const rootPath = existingProject?.rootPath ?? detected.rootPath;
-    const probes = await Promise.all(
-      this.services.adapters.list().map((adapter) => adapter.probe()),
-    );
-    const timelines = existingProject
-      ? this.services.repository.listTimelines(existingProject.id)
+    const now = Date.now();
+    const probes = !forceRefresh && this.probeCache && this.probeCache.expiresAt > now
+      ? this.probeCache.value
+      : await Promise.all(this.services.adapters.list().map((adapter) => adapter.probe()));
+    this.probeCache = { expiresAt: now + 30_000, value: probes };
+    const summaries = existingProject
+      ? await this.services.repository.listTimelineSummaries(existingProject.id, 100)
       : [];
     const managedNativeSessions = new Set<string>();
-    const managed = timelines.map((timeline): ManagedConversationItem => {
-      const moments = this.services.repository.listMoments(timeline.id);
-      const executions = this.services.repository.listExecutions(timeline.id);
-      for (const execution of executions) {
-        if (execution.nativeSessionId) {
-          managedNativeSessions.add(`${execution.agentId}\0${execution.nativeSessionId}`);
-        }
+    if (existingProject) {
+      for (const session of await this.services.repository.listManagedNativeSessions(existingProject.id)) {
+        managedNativeSessions.add(`${session.agentId}\0${session.nativeSessionId}`);
       }
-      const lastExecution = executions.at(-1) ?? null;
-      const lastActivity = Math.max(
-        timeline.createdAt,
-        ...moments.map((moment) => moment.createdAt),
-        ...executions.map((execution) => execution.endedAt ?? execution.startedAt),
-      );
+    }
+    const managed = summaries.map((summary): ManagedConversationItem => {
+      const { timeline } = summary;
       return {
         kind: "managed",
         timelineId: timeline.id,
         title: timeline.title?.trim() || `Timeline ${shortId(timeline.id)}`,
-        agentId: lastExecution?.agentId ?? null,
-        lastActivity,
-        momentCount: moments.length,
-        running: this.services.repository.findRunningExecution(timeline.id) !== null,
+        agentId: summary.lastAgentId,
+        lastActivity: summary.lastActivity,
+        momentCount: summary.momentCount,
+        running: summary.running,
+        failedCaptureCount: summary.failedCaptureCount,
       };
     });
 
-    const diagnostics: string[] = [];
-    const nativeGroups = await Promise.all(
-      this.services.adapters.list().map(async (adapter) => {
-        const probe = probes.find((candidate) => candidate.agentId === adapter.id);
-        if (!probe?.ready || !adapter.sessions) return [];
-        try {
-          return await withTimeout(
-            adapter.sessions.discover({ cwd: rootPath, limit: 50 }),
-            5_000,
-            `${probe.displayName} session discovery timed out.`,
-          );
-        } catch (error) {
-          diagnostics.push(
-            `${probe.displayName}: ${oneLine(error instanceof Error ? error.message : String(error))}`,
-          );
-          return [];
-        }
-      }),
-    );
-    const native = nativeGroups
+    const cachedDiscovery = this.discoveryCache.get(rootPath);
+    let diagnostics: string[];
+    let nativeGroups: NativeSessionSummary[][];
+    if (!forceRefresh && cachedDiscovery && cachedDiscovery.expiresAt > now) {
+      diagnostics = [...cachedDiscovery.diagnostics];
+      nativeGroups = cachedDiscovery.value;
+    } else {
+      diagnostics = [];
+      nativeGroups = await Promise.all(
+        this.services.adapters.list().map(async (adapter) => {
+          const probe = probes.find((candidate) => candidate.agentId === adapter.id);
+          if (!probe?.ready || !adapter.sessions) return [];
+          try {
+            return await withTimeout(
+              adapter.sessions.discover({ cwd: rootPath, limit: 50 }),
+              5_000,
+              `${probe.displayName} session discovery timed out.`,
+            );
+          } catch (error) {
+            diagnostics.push(
+              `${probe.displayName}: ${oneLine(error instanceof Error ? error.message : String(error))}`,
+            );
+            return [];
+          }
+        }),
+      );
+      this.discoveryCache.set(rootPath, {
+        expiresAt: now + 30_000,
+        value: nativeGroups,
+        diagnostics: [...diagnostics],
+      });
+    }
+    const nativeCandidates = nativeGroups
       .flat()
       .filter((session) => resolve(session.cwd) === resolve(rootPath))
-      .filter((session) => {
-        if (managedNativeSessions.has(`${session.agentId}\0${session.nativeSessionId}`)) return false;
-        return this.services.repository.findNativeSessionImport(
-          session.agentId,
-          session.nativeSessionId,
-        ) === null;
-      })
+      .filter((session) => !managedNativeSessions.has(`${session.agentId}\0${session.nativeSessionId}`));
+    const native = (await Promise.all(nativeCandidates.map(async (session) => ({
+      session,
+      imported: await this.services.repository.findNativeSessionImport(
+        session.agentId,
+        session.nativeSessionId,
+      ),
+    }))))
+      .filter(({ imported }) => imported === null)
+      .map(({ session }) => session)
       .map((session): NativeConversationItem => ({ ...session, kind: "native" }));
 
     return {
@@ -153,10 +174,19 @@ export class TuiApplication {
     };
   }
 
-  loadTimeline(timelineId: string): TimelineDetailModel {
-    const timeline = this.services.repository.getTimeline(timelineId);
+  async loadTimeline(timelineId: string): Promise<TimelineDetailModel> {
+    const timeline = await this.services.repository.getTimeline(timelineId);
     if (!timeline) throw new AgentReplayError("timeline_not_found", `Timeline ${timelineId} does not exist.`);
-    const root = new TimelineService(this.services.repository).tree(timelineId);
+    const root = await new TimelineService(this.services.repository).tree(timelineId);
+    const executionIds = new Set<string>();
+    const collect = (node: NonNullable<typeof root>): void => {
+      executionIds.add(node.moment.executionId);
+      node.children.forEach(collect);
+    };
+    if (root) collect(root);
+    const executions = new Map(
+      await Promise.all([...executionIds].map(async (id) => [id, await this.services.repository.getExecution(id)] as const)),
+    );
     const moments: TimelineMomentItem[] = [];
     const walk = (
       node: NonNullable<typeof root>,
@@ -164,7 +194,7 @@ export class TuiApplication {
       last: boolean,
       rootNode: boolean,
     ): void => {
-      const execution = this.services.repository.getExecution(node.moment.executionId);
+      const execution = executions.get(node.moment.executionId);
       moments.push({
         id: node.moment.id,
         treePrefix: rootNode ? "● " : `${prefix}${last ? "└─" : "├─"} `,
@@ -183,9 +213,9 @@ export class TuiApplication {
   }
 
   async loadMoment(momentId: string): Promise<MomentDetailModel> {
-    const moment = this.services.repository.getMoment(momentId);
+    const moment = await this.services.repository.getMoment(momentId);
     if (!moment) throw new AgentReplayError("moment_not_found", `Moment ${momentId} does not exist.`);
-    const execution = this.services.repository.getExecution(moment.executionId);
+    const execution = await this.services.repository.getExecution(moment.executionId);
     const messages = (await this.services.conversations.tail(moment.conversationRef, 12))
       .flatMap((event): MomentDetailModel["messages"] => {
         if (event.type === "user.message") return [{ role: "user", text: oneLine(event.text) }];
@@ -196,7 +226,7 @@ export class TuiApplication {
     const manifest = await this.services.snapshots.readManifest(moment.snapshotRef);
     let changedFiles = manifest.entries.map((entry) => entry.path);
     if (moment.parentId) {
-      const parent = this.services.repository.getMoment(moment.parentId);
+      const parent = await this.services.repository.getMoment(moment.parentId);
       if (parent) {
         const parentManifest = await this.services.snapshots.readManifest(parent.snapshotRef);
         changedFiles = changedPaths(parentManifest.entries, manifest.entries);
@@ -210,9 +240,6 @@ export class TuiApplication {
       recovery = (await this.services.adapters
         .get(execution.agentId)
         .planRecovery(moment, checkpoint)).report;
-      if (recovery.fidelity === "workspace-only" && moment.conversationRef.eventCount > 0) {
-        recovery = { ...recovery, fidelity: "rehydrated" };
-      }
     }
     return {
       momentId,
@@ -232,21 +259,30 @@ export class TuiApplication {
       title: temporaryTitle(),
       titleKind: "temporary",
       cliEntrypoint: this.entrypoint,
+      ...(this.captureEntrypoint ? { captureEntrypoint: this.captureEntrypoint } : {}),
     });
     return { timelineId: result.timeline.id, exitCode: result.exitCode };
   }
 
-  async continueMoment(timelineId: string, momentId: string, agentId: string): Promise<LaunchOutcome> {
-    const timeline = this.services.repository.getTimeline(timelineId);
+  async continueMoment(
+    timelineId: string,
+    momentId: string,
+    agentId: string,
+    options: { initialPrompt?: string; agentArgs?: string[] } = {},
+  ): Promise<LaunchOutcome> {
+    const timeline = await this.services.repository.getTimeline(timelineId);
     if (!timeline) throw new AgentReplayError("timeline_not_found", `Timeline ${timelineId} does not exist.`);
-    const project = this.services.repository.getProject(timeline.projectId);
+    const project = await this.services.repository.getProject(timeline.projectId);
     if (!project) throw new AgentReplayError("project_not_found", "Timeline project is missing.");
     const result = await this.services.runtime.startAgent({
       rootPath: project.rootPath,
       agentId,
       timelineId,
       fromMomentId: momentId,
+      ...(options.initialPrompt ? { initialPrompt: options.initialPrompt } : {}),
+      ...(options.agentArgs && options.agentArgs.length > 0 ? { agentArgs: options.agentArgs } : {}),
       cliEntrypoint: this.entrypoint,
+      ...(this.captureEntrypoint ? { captureEntrypoint: this.captureEntrypoint } : {}),
     });
     return { timelineId: result.timeline.id, exitCode: result.exitCode };
   }
@@ -265,27 +301,28 @@ export class TuiApplication {
       sourceSessionId: session.nativeSessionId,
       title: session.title ?? session.preview ?? `${session.agentId} conversation`,
       cliEntrypoint: this.entrypoint,
+      ...(this.captureEntrypoint ? { captureEntrypoint: this.captureEntrypoint } : {}),
     });
     return { timelineId: result.timeline.id, exitCode: result.exitCode };
   }
 
-  switchMoment(timelineId: string, momentId: string): void {
-    new TimelineService(this.services.repository).switchActive(timelineId, momentId);
+  async switchMoment(timelineId: string, momentId: string): Promise<void> {
+    await new TimelineService(this.services.repository).switchActive(timelineId, momentId);
   }
 
-  renameTimeline(timelineId: string, title: string): void {
+  async renameTimeline(timelineId: string, title: string): Promise<void> {
     const normalized = oneLine(title).slice(0, 120);
     if (!normalized) throw new AgentReplayError("invalid_title", "Timeline title cannot be empty.");
-    this.services.repository.updateTimelineTitle(timelineId, normalized, "manual");
+    await this.services.repository.updateTimelineTitle(timelineId, normalized, "manual");
   }
 
-  languagePreference(): LanguagePreference {
-    const value = this.services.repository.getPreference("global", "ui.language");
+  async languagePreference(): Promise<LanguagePreference> {
+    const value = await this.services.repository.getPreference("global", "ui.language");
     return value === "zh-CN" || value === "en" || value === "auto" ? value : "auto";
   }
 
-  setLanguagePreference(value: LanguagePreference): void {
-    this.services.repository.setPreference("global", "ui.language", value);
+  async setLanguagePreference(value: LanguagePreference): Promise<void> {
+    await this.services.repository.setPreference("global", "ui.language", value);
   }
 }
 
@@ -308,8 +345,8 @@ function oneLine(value: string): string {
 }
 
 function changedPaths(before: SnapshotManifestEntry[], after: SnapshotManifestEntry[]): string[] {
-  const oldEntries = new Map(before.map((entry) => [entry.path, `${entry.mode}:${entry.sha256}`]));
-  const newEntries = new Map(after.map((entry) => [entry.path, `${entry.mode}:${entry.sha256}`]));
+  const oldEntries = new Map(before.map((entry) => [entry.path, `${entry.mode}:${entry.blobOid}`]));
+  const newEntries = new Map(after.map((entry) => [entry.path, `${entry.mode}:${entry.blobOid}`]));
   return [...new Set([...oldEntries.keys(), ...newEntries.keys()])]
     .filter((path) => oldEntries.get(path) !== newEntries.get(path))
     .sort();

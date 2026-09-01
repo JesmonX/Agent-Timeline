@@ -28,8 +28,12 @@ export async function findExecutable(
   return null;
 }
 
-export function shellCommand(executable: string, args: string[]): string {
-  return [executable, ...args].map(quoteShell).join(" ");
+export function shellCommand(
+  executable: string,
+  args: string[],
+  targetPlatform: NodeJS.Platform = process.platform,
+): string {
+  return [executable, ...args].map((value) => quoteShell(value, targetPlatform)).join(" ");
 }
 
 export function validatePassthroughArgs(agentId: string, args: string[]): void {
@@ -56,7 +60,26 @@ export function validatePassthroughArgs(agentId: string, args: string[]): void {
   }
 }
 
-function quoteShell(value: string): string {
-  if (process.platform === "win32") return `"${value.replaceAll('"', '\\"')}"`;
+function quoteShell(value: string, targetPlatform: NodeJS.Platform): string {
+  if (targetPlatform === "win32") return quoteWindowsArgument(value);
   return `'${value.replaceAll("'", `'"'"'`)}'`;
+}
+
+function quoteWindowsArgument(value: string): string {
+  let result = '"';
+  let backslashes = 0;
+  for (const character of value) {
+    if (character === "\\") {
+      backslashes += 1;
+      continue;
+    }
+    if (character === '"') {
+      result += `${"\\".repeat(backslashes * 2 + 1)}"`;
+      backslashes = 0;
+      continue;
+    }
+    result += `${"\\".repeat(backslashes)}${character}`;
+    backslashes = 0;
+  }
+  return `${result}${"\\".repeat(backslashes * 2)}"`;
 }

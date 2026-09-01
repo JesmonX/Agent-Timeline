@@ -1,5 +1,5 @@
+import { createReadStream } from "node:fs";
 import { spawn } from "node:child_process";
-import { readFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import type {
   AgentCapabilities,
@@ -226,6 +226,9 @@ function codexAppServerRequest(
     let stdout = "";
     let stderr = "";
     let settled = false;
+    const initializeId = Math.floor(Math.random() * 1_000_000_000) + 1;
+    const requestId = initializeId + 1;
+    let requestSent = false;
     const finish = (error: Error | null, value?: Record<string, unknown>) => {
       if (settled) return;
       settled = true;
@@ -249,30 +252,55 @@ function codexAppServerRequest(
         let message: Record<string, unknown>;
         try { message = JSON.parse(line) as Record<string, unknown>; }
         catch { continue; }
-        if (message.id !== 2) continue;
+        if (message.id === initializeId) {
+          if (message.error) {
+            finish(new Error(`Codex initialize failed: ${JSON.stringify(message.error)}`));
+            continue;
+          }
+          if (!requestSent) {
+            requestSent = true;
+            send({ method: "initialized", params: {} });
+            send({ method, id: requestId, params });
+          }
+          continue;
+        }
+        if (message.id !== requestId) continue;
         if (message.error) finish(new Error(`Codex ${method} failed: ${JSON.stringify(message.error)}`));
         else finish(null, asRecord(message.result));
       }
     });
     child.on("error", (error) => finish(error));
-    child.on("exit", (code) => {
+    child.on("close", (code) => {
       if (!settled) finish(new Error(`Codex app-server exited with ${code}. ${stderr}`));
     });
     const send = (value: unknown) => child.stdin.write(`${JSON.stringify(value)}\n`);
     send({
       method: "initialize",
-      id: 1,
+      id: initializeId,
       params: { clientInfo: { name: "agent_replay", title: "Agent Replay", version: "0.1.0" } },
     });
-    send({ method: "initialized", params: {} });
-    send({ method, id: 2, params });
   });
 }
 
 async function countTranscriptLines(path: string): Promise<number> {
-  return readFile(path, "utf8")
-    .then((value) => value.split(/\r?\n/).filter((line) => line.trim()).length)
-    .catch(() => 0);
+  return new Promise((resolve) => {
+    const stream = createReadStream(path);
+    let lines = 0;
+    let hasContent = false;
+    stream.on("data", (chunk: string | Buffer) => {
+      const bytes = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+      for (const byte of bytes) {
+        if (byte === 0x0a) {
+          if (hasContent) lines += 1;
+          hasContent = false;
+        } else if (byte !== 0x0d && byte !== 0x20 && byte !== 0x09) {
+          hasContent = true;
+        }
+      }
+    });
+    stream.on("end", () => resolve(lines + (hasContent ? 1 : 0)));
+    stream.on("error", () => resolve(0));
+  });
 }
 
 function oneLine(value: string): string {

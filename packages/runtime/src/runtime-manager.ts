@@ -17,10 +17,13 @@ import {
   ObjectStore,
   SnapshotEngine,
   detectSource,
+  maintainStoredObjects,
   type SnapshotPolicy,
   type StateLayout,
+  withDirectoryLock,
 } from "@agent-replay/storage";
 import { CaptureService } from "./capture-service.js";
+import { startCaptureIpcServer, type CaptureIpcServer } from "./capture-ipc.js";
 import { ProcessRuntime } from "./process-runtime.js";
 import { createHandoffPacket } from "./rehydration.js";
 import {
@@ -40,6 +43,7 @@ export interface StartAgentRequest {
   initialPrompt?: string;
   agentArgs?: string[];
   cliEntrypoint: string;
+  captureEntrypoint?: string;
   onPrepared?: (info: PreparedExecutionInfo) => void | Promise<void>;
   adoption?: {
     sourceSessionId: string;
@@ -55,6 +59,7 @@ export interface AdoptNativeSessionRequest {
   sourceSessionId: string;
   title: string;
   cliEntrypoint: string;
+  captureEntrypoint?: string;
   onPrepared?: (info: PreparedExecutionInfo) => void | Promise<void>;
 }
 
@@ -100,10 +105,10 @@ export class RuntimeManager {
 
   async ensureProject(path: string): Promise<Project> {
     const detected = await detectSource(path);
-    const existing = this.repository.findProjectByRoot(detected.rootPath);
+    const existing = await this.repository.findProjectByRoot(detected.rootPath);
     if (existing) return existing;
     const projectId = createId("prj");
-    const project = this.repository.createProject({
+    const project = await this.repository.createProject({
       id: projectId,
       rootPath: detected.rootPath,
       sourceKind: detected.sourceKind,
@@ -114,19 +119,19 @@ export class RuntimeManager {
     return project;
   }
 
-  ensureTimeline(
+  async ensureTimeline(
     project: Project,
     timelineId?: string,
     title?: string,
     titleKind: Timeline["titleKind"] = "manual",
-  ): Timeline {
+  ): Promise<Timeline> {
     if (timelineId) {
-      const timeline = this.repository.getTimeline(timelineId);
+      const timeline = await this.repository.getTimeline(timelineId);
       invariant(timeline, "timeline_not_found", `Timeline ${timelineId} does not exist.`);
       invariant(timeline.projectId === project.id, "timeline_wrong_project", "Timeline belongs to another project.");
       return timeline;
     }
-    const existing = this.repository.listTimelines(project.id)[0];
+    const existing = (await this.repository.listTimelines(project.id))[0];
     if (existing && !title) return existing;
     return this.repository.createTimeline({
       id: createId("tl"),
@@ -138,7 +143,7 @@ export class RuntimeManager {
   }
 
   async adoptNativeSession(request: AdoptNativeSessionRequest): Promise<StartAgentResult> {
-    const existing = this.repository.findNativeSessionImport(
+    const existing = await this.repository.findNativeSessionImport(
       request.agentId,
       request.sourceSessionId,
     );
@@ -179,6 +184,7 @@ export class RuntimeManager {
       title: request.title,
       titleKind: "native",
       cliEntrypoint: request.cliEntrypoint,
+      ...(request.captureEntrypoint ? { captureEntrypoint: request.captureEntrypoint } : {}),
       adoption: {
         sourceSessionId: request.sourceSessionId,
         checkpoint,
@@ -190,7 +196,7 @@ export class RuntimeManager {
 
   async startAgent(request: StartAgentRequest): Promise<StartAgentResult> {
     const project = await this.ensureProject(request.rootPath);
-    const timeline = this.ensureTimeline(
+    const timeline = await this.ensureTimeline(
       project,
       request.timelineId,
       request.title,
@@ -198,7 +204,7 @@ export class RuntimeManager {
     );
     await this.recoverStaleExecution(timeline.id);
     invariant(
-      this.repository.findRunningExecution(timeline.id) === null,
+      await this.repository.findRunningExecution(timeline.id) === null,
       "timeline_running",
       "This Timeline already has a running Execution.",
     );
@@ -207,12 +213,12 @@ export class RuntimeManager {
     invariant(probe.ready && probe.executable, "agent_not_ready", `${probe.displayName} is not ready.`);
 
     let startingMoment = request.fromMomentId
-      ? this.repository.resolveMoment(request.fromMomentId, timeline.id)
+      ? await this.repository.resolveMoment(request.fromMomentId, timeline.id)
       : timeline.activeMomentId
-        ? this.repository.getMoment(timeline.activeMomentId)
+        ? await this.repository.getMoment(timeline.activeMomentId)
         : null;
     const executionId = createId("exec");
-    const execution = this.repository.createExecution({
+    const execution = await this.repository.createExecution({
       id: executionId,
       projectId: project.id,
       timelineId: timeline.id,
@@ -222,6 +228,7 @@ export class RuntimeManager {
       startedAt: Date.now(),
     });
 
+    let captureIpc: CaptureIpcServer | null = null;
     try {
       await writeExecutionLease(this.layout, execution.id);
       await appendLifecycleLog(this.layout, execution.id, "execution.created", {
@@ -231,17 +238,20 @@ export class RuntimeManager {
       }).catch(() => undefined);
       if (!startingMoment) {
         const rootId = createId("mom");
-        const snapshotRef = await this.snapshots.capture(
-          project,
-          project.rootPath,
-          rootId,
-          null,
-          this.snapshotPolicy,
+        const snapshotRef = await withDirectoryLock(
+          join(this.layout.locks, `${project.id}.lock`),
+          () => this.snapshots.capture(
+            project,
+            project.rootPath,
+            rootId,
+            null,
+            this.snapshotPolicy,
+          ),
         );
         const adoptionCheckpointRef = request.adoption
           ? await this.objects.putJson(request.adoption.checkpoint)
           : null;
-        startingMoment = this.repository.createMoment({
+        startingMoment = await this.repository.createMoment({
           id: rootId,
           timelineId: timeline.id,
           parentId: null,
@@ -252,8 +262,11 @@ export class RuntimeManager {
           trigger: request.adoption ? "adopted" : "root",
           createdAt: Date.now(),
         });
+        await this.snapshots
+          .finalizeSnapshot(project, startingMoment.id, startingMoment.snapshotRef)
+          .catch(() => undefined);
         if (request.adoption) {
-          this.repository.createNativeSessionImport({
+          await this.repository.createNativeSessionImport({
             agentId: adapter.id,
             sourceSessionId: request.adoption.sourceSessionId,
             timelineId: timeline.id,
@@ -291,7 +304,7 @@ export class RuntimeManager {
         "Native session adoption could not create a safe fork.",
       );
       if (recovery?.kind === "workspace-only" && startingMoment.conversationRef.eventCount > 0) {
-        const sourceExecution = this.repository.getExecution(startingMoment.executionId);
+        const sourceExecution = await this.repository.getExecution(startingMoment.executionId);
         const events = await this.conversations.read(startingMoment.conversationRef);
         const packet = await createHandoffPacket(
           this.layout.root,
@@ -312,10 +325,18 @@ export class RuntimeManager {
         };
       }
 
+      if (request.captureEntrypoint) {
+        captureIpc = await startCaptureIpcServer(
+          this.layout,
+          execution.id,
+          adapter.id,
+          (payload) => this.captureService.capture(execution.id, adapter.id, payload),
+        );
+      }
       const captureCommand = shellCommand(process.execPath, [
         ...process.execArgv,
-        request.cliEntrypoint,
-        "__capture",
+        request.captureEntrypoint ?? request.cliEntrypoint,
+        ...(!request.captureEntrypoint ? ["__capture"] : []),
         "--execution",
         execution.id,
         "--adapter",
@@ -330,26 +351,35 @@ export class RuntimeManager {
         passthroughArgs: request.agentArgs ?? [],
         stateDir: this.layout.root,
       });
+      if (captureIpc) {
+        launch.envPatch.AGENT_REPLAY_CAPTURE_ENDPOINT = captureIpc.endpoint;
+        launch.envPatch.AGENT_REPLAY_CAPTURE_TOKEN = captureIpc.token;
+        launch.envPatch.AGENT_REPLAY_CAPTURE_LOG = join(this.layout.logs, `capture-${execution.id}.log`);
+      }
       await request.onPrepared?.({
         executionId: execution.id,
         timelineId: timeline.id,
         workspacePath: workspace.path,
         recovery,
       });
-      this.repository.updateExecution(execution.id, { status: "running" });
+      await this.repository.updateExecution(execution.id, { status: "running" });
       await appendLifecycleLog(this.layout, execution.id, "execution.running", {
         workspacePath: workspace.path,
         recoveryFidelity: recovery?.report.fidelity ?? null,
       }).catch(() => undefined);
       const exitCode = await this.processes.launch(launch);
+      let finalCaptureSucceeded = false;
       await this.captureService
         .capture(execution.id, adapter.id, { hook_event_name: "exit" }, "exit")
+        .then(() => {
+          finalCaptureSucceeded = true;
+        })
         .catch(async (error) => {
           await appendLifecycleLog(this.layout, execution.id, "execution.final_capture_failed", {
             error: error instanceof Error ? error.message : String(error),
           }).catch(() => undefined);
         });
-      this.repository.updateExecution(execution.id, {
+      await this.repository.updateExecution(execution.id, {
         status: exitCode === 0 ? "exited" : "crashed",
         exitCode,
         endedAt: Date.now(),
@@ -358,20 +388,24 @@ export class RuntimeManager {
         exitCode,
         status: exitCode === 0 ? "exited" : "crashed",
       }).catch(() => undefined);
+      if (finalCaptureSucceeded) {
+        await this.retainLatestTimelineWorkspace(project, timeline.id, workspace.id);
+        await this.runPostExitMaintenance(execution.id);
+      }
       return {
         project,
-        timeline: this.repository.getTimeline(timeline.id)!,
+        timeline: (await this.repository.getTimeline(timeline.id))!,
         executionId: execution.id,
         workspacePath: workspace.path,
         exitCode,
         recovery,
       };
     } catch (error) {
-      const latest = this.repository.getExecution(execution.id);
+      const latest = await this.repository.getExecution(execution.id);
       if (latest?.workspaceId) {
-        this.repository.updateWorkspaceStatus(latest.workspaceId, "orphaned");
+        await this.repository.updateWorkspaceStatus(latest.workspaceId, "orphaned");
       }
-      this.repository.updateExecution(execution.id, {
+      await this.repository.updateExecution(execution.id, {
         status: "crashed",
         exitCode: 1,
         endedAt: Date.now(),
@@ -381,17 +415,64 @@ export class RuntimeManager {
       }).catch(() => undefined);
       throw error;
     } finally {
+      await captureIpc?.close().catch(() => undefined);
       await removeExecutionLease(this.layout, execution.id).catch(() => undefined);
     }
   }
 
+  private async retainLatestTimelineWorkspace(
+    project: Project,
+    timelineId: string,
+    retainedWorkspaceId: string,
+  ): Promise<void> {
+    for (const workspace of await this.repository.listWorkspaces(project.id)) {
+      if (workspace.id === retainedWorkspaceId || workspace.status !== "ready") continue;
+      const owner = await this.repository.getExecution(workspace.executionId);
+      if (owner?.timelineId !== timelineId || owner.status === "running" || owner.status === "starting") {
+        continue;
+      }
+      try {
+        await this.snapshots.removeWorkspace(project, workspace.path);
+        await this.repository.updateWorkspaceStatus(workspace.id, "removed");
+      } catch (error) {
+        await appendLifecycleLog(this.layout, workspace.executionId, "workspace.retention_failed", {
+          error: error instanceof Error ? error.message : String(error),
+        }).catch(() => undefined);
+      }
+    }
+  }
+
+  private async runPostExitMaintenance(executionId: string): Promise<void> {
+    const lastRun = Number(await this.repository.getPreference("maintenance", "last_auto_run") ?? 0);
+    if (Number.isFinite(lastRun) && Date.now() - lastRun < 24 * 60 * 60 * 1000) return;
+    let anotherExecutionIsRunning = false;
+    for (const project of await this.repository.listProjects()) {
+      for (const timeline of await this.repository.listTimelines(project.id)) {
+        if (await this.repository.findRunningExecution(timeline.id)) {
+          anotherExecutionIsRunning = true;
+          break;
+        }
+      }
+      if (anotherExecutionIsRunning) break;
+    }
+    if (anotherExecutionIsRunning) return;
+    try {
+      await maintainStoredObjects(this.repository, this.objects, this.layout, true);
+      await this.repository.setPreference("maintenance", "last_auto_run", String(Date.now()));
+    } catch (error) {
+      await appendLifecycleLog(this.layout, executionId, "maintenance.failed", {
+        error: error instanceof Error ? error.message : String(error),
+      }).catch(() => undefined);
+    }
+  }
+
   private async recoverStaleExecution(timelineId: string): Promise<void> {
-    const execution = this.repository.findRunningExecution(timelineId);
+    const execution = await this.repository.findRunningExecution(timelineId);
     if (!execution) return;
     const lease = await executionLeaseStatus(this.layout, execution.id);
     const missingAndOld = lease === "missing" && Date.now() - execution.startedAt > 30_000;
     if (lease !== "stale" && !missingAndOld) return;
-    this.repository.updateExecution(execution.id, {
+    await this.repository.updateExecution(execution.id, {
       status: "crashed",
       exitCode: 1,
       endedAt: Date.now(),
@@ -418,10 +499,11 @@ export class RuntimeManager {
       status: "creating",
       createdAt: Date.now(),
     };
-    this.repository.createWorkspace(workspace);
-    this.repository.updateExecution(executionId, { workspaceId });
+    await this.repository.createWorkspace(workspace);
+    await this.repository.updateExecution(executionId, { workspaceId });
+    await this.snapshots.finalizeSnapshot(project, moment.id, moment.snapshotRef).catch(() => undefined);
     await this.snapshots.restore(project, moment.snapshotRef, path);
-    this.repository.updateWorkspaceStatus(workspaceId, "ready");
+    await this.repository.updateWorkspaceStatus(workspaceId, "ready");
     return { ...workspace, status: "ready" };
   }
 
@@ -430,14 +512,14 @@ export class RuntimeManager {
     moment: Moment,
     executionId: string,
   ): Promise<RecoveryPlan | null> {
-    const execution = this.repository.getExecution(executionId);
+    const execution = await this.repository.getExecution(executionId);
     if (!execution?.startedFromMomentId) return null;
     const checkpoint = moment.nativeCheckpointRef
       ? await this.objects.getJson<import("@agent-replay/core").NativeCheckpointEnvelope>(
           moment.nativeCheckpointRef,
         )
       : null;
-    const sourceExecution = this.repository.getExecution(moment.executionId);
+    const sourceExecution = await this.repository.getExecution(moment.executionId);
     if (sourceExecution?.agentId !== adapter.id) {
       return {
         kind: "workspace-only",
